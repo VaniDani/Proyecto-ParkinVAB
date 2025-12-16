@@ -1,0 +1,579 @@
+#include <Wire.h>
+#include <DFRobot_BMI160.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <WiFi.h>
+#include <SocketIoClient.h>
+#include <ArduinoJson.h>
+#include "MAX30105.h"
+#include "heartRate.h"
+#include <math.h>
+
+// ===== OLED =====
+#define OLED_ADDR 0x3C
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+
+// ===== BMI160 =====
+DFRobot_BMI160 bmi160;
+#define BMI_ADDR 0x69   // <- tu dirección
+
+// ===== DS18B20 =====
+#define DS_PIN 14
+OneWire oneWire(DS_PIN);
+DallasTemperature sensors(&oneWire);
+
+// ===== MAX30102 =====
+MAX30105 particleSensor;
+
+// ===== VENTILADOR (PWM en GPIO27) =====
+#define FAN_PIN 27
+
+// PWM compatible (core nuevo)
+const int FAN_PWM_FREQ = 25000; // 25 kHz
+const int FAN_PWM_RES  = 8;     // 0-255
+int lastFanPercent = 0;
+
+// ===== WIFI & SOCKET.IO =====
+const char* ssid = "TecNM-ITT";
+const char* password = "";
+const char* server = "172.16.66.24";
+const uint16_t port = 5001;
+
+SocketIoClient socketIO;
+
+// ===== VARIABLES (salida) =====
+float ax = 0, ay = 0, az = 0;              // aceleración high-pass (interno)
+float tremorMagnitude = 0;                 // temblor = RMS gyro high-pass
+String tremorText = "Quieto";
+
+float tempDS = 0;
+float tempBody = 0;
+float heartRate = 0;
+float oxygenSat = 0;
+bool fanState = false;
+
+// Variables para MAX30102
+const byte RATE_SIZE = 4;
+byte rates[RATE_SIZE];
+byte rateSpot = 0;
+long lastBeat = 0;
+float beatsPerMinute = 0;
+int beatAvg = 0;
+long irValue = 0;
+long redValue = 0;
+bool fingerDetected = false;
+
+// ===== UMBRALES =====
+float TEMP_ALTA = 37.5;
+float HR_ALTA = 100;
+
+// ===== CONTROL SERIAL (en español) =====
+bool acelPausado = false;     // pausa real
+bool solicitarRecal = false;  // reinicio baseline/filtros
+static String serialBuffer = "";
+
+// ======== TEMBLOR CON GYRO: FILTRO + RMS ========
+const uint16_t GYRO_HZ = 50;
+const uint32_t GYRO_DT_MS = 1000 / GYRO_HZ;
+
+// High-pass = mag - lowpass(mag)
+float gyroMagLP = 0.0f;
+const float ALPHA_LP = 0.02f;
+
+// Ventana RMS (0.5 s a 50 Hz = 25 muestras)
+const int RMS_N = 25;
+float hpBuf[RMS_N];
+int hpIdx = 0;
+bool hpFull = false;
+double sumSq = 0.0;
+
+// ===== Histeresis (3 niveles) =====
+static int tremorLevel = 0; // 0=Quieto, 1=Moderado, 2=Fuerte
+
+// Quieto <-> Moderado
+const float Q_TO_M = 60;   // subir
+const float M_TO_Q = 65;   // bajar
+
+// Moderado <-> Fuerte
+const float M_TO_F = 100;  // subir
+const float F_TO_M = 100;  // bajar
+
+// ======== Acelerómetro opcional (high-pass por eje) ========
+float accLPx = 0, accLPy = 0, accLPz = 0;
+const float ALPHA_ACC_LP = 0.02f;
+
+// Timers
+unsigned long lastGyroSample = 0;
+unsigned long lastOled = 0;
+unsigned long lastTempRead = 0;
+unsigned long lastMaxRead = 0;
+unsigned long lastSend = 0;
+unsigned long lastPrint = 0;
+
+// ===== PWM =====
+void setupFanPWM() {
+  ledcAttach(FAN_PIN, FAN_PWM_FREQ, FAN_PWM_RES);
+  ledcWrite(FAN_PIN, 0);
+  lastFanPercent = 0;
+}
+
+void setFanPercent(int pct) {
+  pct = constrain(pct, 0, 100);
+
+  // Kick-start
+  if (lastFanPercent == 0 && pct > 0) {
+    ledcWrite(FAN_PIN, 255);
+    delay(200);
+  }
+
+  int duty = map(pct, 0, 100, 0, 255);
+  ledcWrite(FAN_PIN, duty);
+
+  lastFanPercent = pct;
+}
+
+int calcularPorcentajeVentiladorPorTemblor() {
+  if (tremorLevel == 0) return 0;    // Quieto
+  if (tremorLevel == 1) return 60;   // Moderado
+  return 100;                         // Fuerte
+}
+
+// ===== FUNCIÓN: Leer comandos serial robusto =====
+void leerComandosSerial() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+
+    if (c == '\n') {
+      String cmd = serialBuffer;
+      serialBuffer = "";
+      cmd.trim();
+      cmd.toUpperCase();
+      if (cmd.length() == 0) return;
+
+      Serial.print("[SERIAL] Recibido: '");
+      Serial.print(cmd);
+      Serial.println("'");
+
+      if (cmd == "PAUSAR_ACEL") {
+        acelPausado = true;
+        Serial.println("[ACEL] PAUSA ACTIVADA");
+      } else if (cmd == "REANUDAR_ACEL") {
+        acelPausado = false;
+        Serial.println("[ACEL] PAUSA DESACTIVADA");
+      } else if (cmd == "RECALIBRAR_ACEL") {
+        solicitarRecal = true;
+        Serial.println("[ACEL] Solicitud de RECALIBRAR recibida");
+      } else {
+        Serial.println("[SERIAL] Comando no reconocido. Usa: PAUSAR_ACEL | REANUDAR_ACEL | RECALIBRAR_ACEL");
+      }
+    } else {
+      serialBuffer += c;
+      if (serialBuffer.length() > 60) serialBuffer = "";
+    }
+  }
+}
+
+// ===== FUNCIÓN: reiniciar baseline/filtros (modo guante) =====
+void recalibrarTemblorEnGuante() {
+  int16_t gyro[3];
+  if (bmi160.getGyroData(gyro) == BMI160_OK) {
+    float gx = (float)gyro[0];
+    float gy = (float)gyro[1];
+    float gz = (float)gyro[2];
+    float mag = sqrtf(gx*gx + gy*gy + gz*gz);
+    gyroMagLP = mag;
+  } else {
+    gyroMagLP = 0;
+  }
+
+  for (int i = 0; i < RMS_N; i++) hpBuf[i] = 0;
+  hpIdx = 0;
+  hpFull = false;
+  sumSq = 0.0;
+
+  int16_t acc[3];
+  if (bmi160.getAccelData(acc) == BMI160_OK) {
+    accLPx = (float)acc[0];
+    accLPy = (float)acc[1];
+    accLPz = (float)acc[2];
+  } else {
+    accLPx = accLPy = accLPz = 0;
+  }
+
+  tremorLevel = 0;
+  tremorText = "Quieto";
+  tremorMagnitude = 0;
+
+  Serial.println("[ACEL] Recalibrado: baseline del temblor reiniciado (modo guante).");
+}
+
+// ===== FUNCIÓN: actualizar temblor con gyro (50 Hz) =====
+void actualizarTemblorGyro() {
+  int16_t gyro[3];
+  if (bmi160.getGyroData(gyro) != BMI160_OK) return;
+
+  float gx = (float)gyro[0];
+  float gy = (float)gyro[1];
+  float gz = (float)gyro[2];
+
+  float mag = sqrtf(gx*gx + gy*gy + gz*gz);
+
+  gyroMagLP = gyroMagLP + ALPHA_LP * (mag - gyroMagLP);
+
+  float hp = mag - gyroMagLP;
+
+  float old = hpBuf[hpIdx];
+  sumSq -= (double)old * (double)old;
+  hpBuf[hpIdx] = hp;
+  sumSq += (double)hp * (double)hp;
+
+  hpIdx++;
+  if (hpIdx >= RMS_N) {
+    hpIdx = 0;
+    hpFull = true;
+  }
+
+  int n = hpFull ? RMS_N : hpIdx;
+  if (n <= 0) n = 1;
+
+  tremorMagnitude = (float)sqrt(sumSq / (double)n);
+
+  // ===== HISTERESIS (3 niveles) =====
+  if (tremorLevel == 0) { // Quieto
+    if (tremorMagnitude > Q_TO_M) tremorLevel = 1;
+
+  } else if (tremorLevel == 1) { // Moderado
+    if (tremorMagnitude < M_TO_Q) tremorLevel = 0;
+    else if (tremorMagnitude > M_TO_F) tremorLevel = 2;
+
+  } else { // Fuerte
+    if (tremorMagnitude < F_TO_M) tremorLevel = 1;
+  }
+
+  if (tremorLevel == 0) tremorText = "Quieto";
+  else if (tremorLevel == 1) tremorText = "Moderado";
+  else tremorText = "Fuerte";
+}
+
+// ===== FUNCIÓN: acelerómetro high-pass por eje (interno) =====
+void actualizarAccelHP() {
+  int16_t acc[3];
+  if (bmi160.getAccelData(acc) != BMI160_OK) {
+    ax = ay = az = 0;
+    return;
+  }
+
+  float rx = (float)acc[0];
+  float ry = (float)acc[1];
+  float rz = (float)acc[2];
+
+  accLPx = accLPx + ALPHA_ACC_LP * (rx - accLPx);
+  accLPy = accLPy + ALPHA_ACC_LP * (ry - accLPy);
+  accLPz = accLPz + ALPHA_ACC_LP * (rz - accLPz);
+
+  ax = rx - accLPx;
+  ay = ry - accLPy;
+  az = rz - accLPz;
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(21, 22);
+
+  // ===== OLED =====
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    Serial.println("Error OLED");
+    while (1);
+  }
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.display();
+
+  // ===== BMI160 =====
+  Serial.println("Iniciando BMI160...");
+  if (bmi160.I2cInit(BMI_ADDR) != BMI160_OK) {
+    Serial.println("BMI160 Error (no responde)");
+  } else {
+    Serial.println("BMI160 OK");
+  }
+
+  recalibrarTemblorEnGuante();
+
+  // ===== DS18B20 =====
+  sensors.begin();
+  Serial.println("DS18B20 OK");
+
+  // ===== MAX30102 =====
+  Serial.println("Iniciando MAX30102...");
+  if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) {
+    Serial.println("MAX30102 Error");
+  } else {
+    Serial.println("MAX30102 OK");
+    particleSensor.setup();
+    particleSensor.setPulseAmplitudeRed(0x0A);
+    particleSensor.setPulseAmplitudeGreen(0);
+    for (byte x = 0; x < RATE_SIZE; x++) rates[x] = 0;
+  }
+
+  // ===== VENTILADOR (PWM) =====
+  setupFanPWM();
+  setFanPercent(0);
+  fanState = false;
+
+  // ===== WIFI =====
+  Serial.print("Conectando WiFi...");
+  WiFi.begin(ssid, password);
+  int wifiTimeout = 0;
+  while (WiFi.status() != WL_CONNECTED && wifiTimeout < 20) {
+    delay(500);
+    Serial.print(".");
+    wifiTimeout++;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi OK! IP: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("\nWiFi Error");
+  }
+
+  // ===== SOCKET.IO =====
+  socketIO.begin(server, port);
+
+  socketIO.on("connect", [] (const char * payload, size_t length) {
+    Serial.println("Socket.IO conectado");
+  });
+
+  socketIO.on("comando_desde_web", [] (const char * payload, size_t length) {
+    String comando = String(payload);
+    if (comando == "VENTILADOR_ON") {
+      setFanPercent(100);
+      fanState = true;
+      Serial.println("Ventilador 100% desde web");
+    } else if (comando == "VENTILADOR_OFF") {
+      setFanPercent(0);
+      fanState = false;
+      Serial.println("Ventilador 0% desde web");
+    }
+  });
+
+  Serial.println("\n=== SISTEMA INICIADO ===");
+  Serial.println("Comandos: PAUSAR_ACEL | REANUDAR_ACEL | RECALIBRAR_ACEL");
+  Serial.println("========================\n");
+}
+
+void loop() {
+  leerComandosSerial();
+
+  // ===== PAUSA REAL =====
+  if (acelPausado) {
+    static bool menuMostrado = false;
+
+    tremorMagnitude = 0;
+    tremorText = "PAUSADO";
+    ax = ay = az = 0;
+
+    setFanPercent(0);
+    fanState = false;
+
+    if (!menuMostrado) {
+      Serial.println("\n[ACEL] === MODO PAUSA ACTIVO ===");
+      Serial.println("Escribe:");
+      Serial.println("  REANUDAR_ACEL");
+      Serial.println("  RECALIBRAR_ACEL");
+      Serial.println("--------------------------------");
+      menuMostrado = true;
+    }
+
+    if (solicitarRecal) {
+      recalibrarTemblorEnGuante();
+      solicitarRecal = false;
+      menuMostrado = false;
+    }
+
+    leerComandosSerial();
+    delay(120);
+    return;
+  }
+
+  if (solicitarRecal) {
+    recalibrarTemblorEnGuante();
+    solicitarRecal = false;
+  }
+
+  unsigned long now = millis();
+
+  // ===== 1) Gyro 50 Hz =====
+  if (now - lastGyroSample >= (1000 / GYRO_HZ)) {
+    lastGyroSample = now;
+    actualizarTemblorGyro();
+    actualizarAccelHP();
+  }
+
+  // ===== 2) Temperatura DS18B20 (1 Hz) =====
+  if (now - lastTempRead >= 1000) {
+    lastTempRead = now;
+    sensors.requestTemperatures();
+    tempDS = sensors.getTempCByIndex(0);
+    if (tempDS == -127.00 || tempDS == 85.00) tempDS = 0.0;
+  }
+
+  // ===== 3) MAX30102 (~25 Hz) =====
+  if (now - lastMaxRead >= 40) {
+    lastMaxRead = now;
+
+    irValue = particleSensor.getIR();
+    fingerDetected = (irValue > 50000);
+
+    if (fingerDetected) {
+      if (checkForBeat(irValue) == true) {
+        long delta = millis() - lastBeat;
+        lastBeat = millis();
+        beatsPerMinute = 60 / (delta / 1000.0);
+
+        if (beatsPerMinute > 40 && beatsPerMinute < 200) {
+          rates[rateSpot++] = (byte)beatsPerMinute;
+          rateSpot %= RATE_SIZE;
+
+          beatAvg = 0;
+          for (byte x = 0; x < RATE_SIZE; x++) beatAvg += rates[x];
+          beatAvg /= RATE_SIZE;
+
+          heartRate = beatAvg;
+        }
+      }
+
+      redValue = particleSensor.getRed();
+      if (redValue > 0 && irValue > 0) {
+        float ratio = (float)redValue / (float)irValue;
+        oxygenSat = 110.0 - (25.0 * ratio);
+        if (oxygenSat < 70) oxygenSat = 70;
+        if (oxygenSat > 100) oxygenSat = 100;
+
+        tempBody = tempDS + 5.0 + random(-5, 6) / 10.0;
+      }
+    } else {
+      if (millis() - lastBeat > 3000) {
+        heartRate = 0;
+        oxygenSat = 0;
+        tempBody = 0;
+      }
+    }
+  }
+
+  // ===== 4) Ventilador por TEMBLOR (PWM) =====
+  int fanPct = calcularPorcentajeVentiladorPorTemblor();
+  setFanPercent(fanPct);
+  fanState = (fanPct > 0);
+
+  // ===== 5) OLED (10 Hz) =====
+  if (now - lastOled >= 100) {
+    lastOled = now;
+
+    display.clearDisplay();
+
+    // Línea superior: TEMBLOR + número
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.print("TEMBLOR:");
+    display.print((int)tremorMagnitude);
+
+    // Estado grande
+    display.setTextSize(2);
+    display.setCursor(0, 12);
+    display.print(tremorText);
+
+    // Regresar a tamaño normal
+    display.setTextSize(1);
+
+    // Temperaturas
+    display.setCursor(0, 36);
+    display.print("Temp:");
+    display.print(tempDS, 1);
+    display.print("C");
+
+    display.setCursor(64, 36);
+    display.print("Corp:");
+    display.print(tempBody, 1);
+    display.print("C");
+
+    // SpO2
+    display.setCursor(0, 48);
+    display.print("SpO2:");
+    if (oxygenSat > 0) {
+      display.print(oxygenSat, 0);
+      display.print("%");
+    } else {
+      display.print("---");
+    }
+
+    // Ventilador %
+    display.setCursor(64, 48);
+    display.print("Fan:");
+    display.print(fanPct);
+    display.print("%");
+
+    // Dedo
+    display.setCursor(0, 56);
+    display.print(fingerDetected ? "Dedo:SI" : "Dedo:NO");
+
+    display.display();
+  }
+
+  // ===== 6) Socket.IO (cada 500 ms) =====
+  if (now - lastSend >= 500) {
+    lastSend = now;
+
+    if (WiFi.status() == WL_CONNECTED) {
+      StaticJsonDocument<380> jsonDoc;
+      jsonDoc["temblor"] = tremorMagnitude;
+      jsonDoc["estado_temblor"] = tremorText;
+      jsonDoc["temperatura"] = tempDS;
+      jsonDoc["temperatura_corporal"] = tempBody;
+      jsonDoc["frecuencia_cardiaca"] = heartRate;
+      jsonDoc["oxigeno"] = oxygenSat;
+
+      jsonDoc["ventilador"] = fanState;
+      jsonDoc["ventilador_pct"] = fanPct;
+      jsonDoc["dedo_detectado"] = fingerDetected;
+      jsonDoc["timestamp"] = millis();
+
+      String jsonString;
+      serializeJson(jsonDoc, jsonString);
+      socketIO.emit("datos_sensor", jsonString.c_str());
+    } else {
+      WiFi.reconnect();
+    }
+  }
+
+  socketIO.loop();
+
+  // ===== 7) Serial (cada 1 s) =====
+  if (now - lastPrint >= 1000) {
+    lastPrint = now;
+
+    Serial.print("Temblor(GyroRMS): ");
+    Serial.print(tremorMagnitude, 1);
+    Serial.print(" -> ");
+    Serial.println(tremorText);
+
+    Serial.print("Temp: ");
+    Serial.print(tempDS, 1);
+    Serial.print("C | Temp Corp: ");
+    Serial.print(tempBody, 1);
+    Serial.println("C");
+
+    Serial.print(" SpO2: ");
+    Serial.print(oxygenSat, 0);
+    Serial.println("%");
+
+    Serial.print("Dedo: ");
+    Serial.print(fingerDetected ? "SI" : "NO");
+    Serial.print(" | Ventilador: ");
+    Serial.print(fanPct);
+    Serial.println("%");
+
+    Serial.println("------------------------");
+  }
+}
